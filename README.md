@@ -9,9 +9,11 @@ Multiplayer-Persistenz.
 
 ## Features
 
-- **Riesige prozedurale Welt** – das Gelände wird aus den Koordinaten berechnet
-  (kein gespeichertes 1-Mio-Feld-Array). Viewport-Culling zeichnet nur den
-  sichtbaren Ausschnitt; texturierte Hex-Kacheln (4 Typen) via Sprite-Pooling.
+- **Riesige Welt** – prozedural erzeugt, in der DB gespeichert und editierbar;
+  der Client hält sie kompakt im Speicher (1 Byte je Feld, ~1 MB bei 1000×1000).
+  Viewport-Culling zeichnet nur den sichtbaren Ausschnitt; texturierte
+  Hex-Kacheln (4 Typen) via Sprite-Pooling. Weltgröße frei änderbar (`mapCols`/
+  `mapRows`) – bei Änderung wird das Gelände automatisch neu generiert.
 - **Login-frei** – jeder Spieler bekommt eine GUID im LocalStorage; beim
   Wiederkommen steht er dort, wo er aufgehört hat.
 - **Multiplayer-Sicht** – fremde Spieler und Häuser erscheinen im Ausschnitt in

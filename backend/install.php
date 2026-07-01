@@ -12,6 +12,7 @@ try {
         $pdo->exec('DROP TABLE IF EXISTS tasks');
         $pdo->exec('DROP TABLE IF EXISTS houses');
         $pdo->exec('DROP TABLE IF EXISTS players');
+        $pdo->exec('DROP TABLE IF EXISTS terrain');
     }
 
     $pdo->exec("
@@ -60,7 +61,16 @@ try {
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
     ");
 
-    send_json(['ok' => true, 'fresh' => $fresh, 'message' => 'Tabellen players, houses, tasks bereit.']);
+    // Gelaende: eine Zeile je Karten-Reihe, cells = mapCols Bytes (Typ/Feld).
+    // BLOB (max 64 KB) reicht fuer 1000 Spalten locker.
+    $pdo->exec("
+        CREATE TABLE IF NOT EXISTS terrain (
+            ridx  INT  NOT NULL PRIMARY KEY,
+            cells BLOB NOT NULL
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+    ");
+
+    send_json(['ok' => true, 'fresh' => $fresh, 'message' => 'Tabellen players, houses, tasks, terrain bereit.']);
 } catch (Throwable $e) {
     send_json(['ok' => false, 'error' => $e->getMessage()], 500);
 }
