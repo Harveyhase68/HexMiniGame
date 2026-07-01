@@ -43,6 +43,24 @@ const FOREIGN_POLL = 3;
 const MOVE_SPEED_CELLS = 0.8;
 const VISIBLE_TASKS = 6; // wie viele Task-Eintraege gleichzeitig sichtbar sind (Rest: scrollen)
 
+// Minimap (rechts oben)
+const MINIMAP_W = 168;    // Breite in px; Hoehe aus dem Welt-Seitenverhaeltnis
+const MINIMAP_STEP = 3;   // Abtast-Schrittweite fuer die Gelaende-Uebersicht
+const MINIMAP_POLL = 5;   // Sekunden zwischen Haeuser-Updates auf der Minimap
+
+// Gelaende-Typen als Byte-Index (fuer die DB-Speicherung 1 Byte/Feld).
+const TYPE_BYTES = ['grass', 'desert', 'water', 'stone'];
+// Deutsche Beschriftung fuer die Editor-Palette.
+const TYPE_LABELS: { [key: string]: string } = {
+    grass: 'Wiese', desert: 'Wueste', water: 'Wasser', stone: 'Stein',
+};
+
+// atob/btoa (Base64 <-> Binaerstring) ambient deklarieren -> kollisionsfrei.
+declare function atob(s: string): string;
+declare function btoa(s: string): string;
+// document nur fuer das Unterdruecken des Browser-Kontextmenues (Web-Build).
+declare const document: any;
+
 interface Tile { col: number; row: number; cx: number; cy: number; type: string; index: number; }
 interface Loot { name: string; weight: number; color: Color | null; }
 interface Range { minCol: number; maxCol: number; minRow: number; maxRow: number; }
@@ -79,9 +97,9 @@ const MAX_ZOOM_CEIL = 3;
 export class HexGame extends Component {
 
     @property({ tooltip: 'Anzahl Spalten' })
-    mapCols = 1000;
+    mapCols = 1200;
     @property({ tooltip: 'Anzahl Zeilen' })
-    mapRows = 1000;
+    mapRows = 1200;
     @property({ tooltip: 'Groesse eines Hex (Umkreisradius in px)' })
     hexRadius = 18;
     @property({ tooltip: 'Laufgeschwindigkeit in px/Sek (im Kartenmassstab)' })
@@ -104,6 +122,11 @@ export class HexGame extends Component {
     private tilePoolUsed: { [key: string]: number } = {};  // wie viele je Typ aktiv
     private tileFrames: { [key: string]: SpriteFrame } = {};
     private tilesReady = false;
+
+    // Gelaende aus der DB: 1 Byte/Feld (Index in TYPE_BYTES). Sobald geladen,
+    // liest terrainAt() daraus statt prozedural zu rechnen.
+    private terrainData: Uint8Array | null = null;
+    private terrainReady = false;
     private markerGfx!: Graphics;
     private foreignGfx!: Graphics; // fremde Spieler/Haeuser (andere Fraktionen)
     private castleGfx!: Graphics;
@@ -115,6 +138,27 @@ export class HexGame extends Component {
     private homeBtn!: Node;
     private taskListNode!: Node; // Container fuer die Reise-Taskliste (rechts unten)
     private taskScrollOffset = 0; // erster sichtbarer Task-Index (Mausrad-Scroll)
+
+    // --- Karten-Editor (Mal-Modus) ---
+    private editBtn!: Node;
+    private editBtnLabel!: Label;
+    private editMode = false;               // Klick faerbt Felder statt zu laufen
+    private paintType = 'grass';            // aktuell gewaehlter Pinsel-Typ
+    private paletteNode!: Node;             // Container der Farbpalette (nur im Edit-Modus)
+    private paletteSwatches: { [type: string]: Graphics } = {};
+    private painting = false;               // rechte Maustaste gedrueckt -> durchgehend malen
+    private ctxMenuHooked = false;          // Browser-Kontextmenue schon unterdrueckt?
+
+    // --- Minimap (rechts oben) ---
+    private minimapNode!: Node;
+    private minimapTerrain: { [key: string]: Graphics } = {}; // 4 Typ-Layer (Uebersicht)
+    private minimapHouseGfx!: Graphics;
+    private minimapViewGfx!: Graphics;  // Viewport-Rechteck
+    private mmW = MINIMAP_W;
+    private mmH = MINIMAP_W;
+    private minimapHouses: any[] = [];
+    private minimapTimer = 0;
+    private minimapBuilt = false;
 
     // --- Daten ---
     private typeColors: { [key: string]: Color } = {};
@@ -225,6 +269,9 @@ export class HexGame extends Component {
         // Fremde Spieler/Haeuser periodisch nachladen (falls jemand laeuft).
         this.foreignTimer += dt;
         if (this.foreignTimer >= FOREIGN_POLL) { this.foreignTimer = 0; this.drawForeignObjects(); }
+        // Minimap-Haeuser periodisch aktualisieren.
+        this.minimapTimer += dt;
+        if (this.minimapTimer >= MINIMAP_POLL) { this.minimapTimer = 0; if (this.minimapBuilt) this.fetchMinimapHouses(); }
     }
 
     onDestroy() {
@@ -233,6 +280,9 @@ export class HexGame extends Component {
         this.node.off(Node.EventType.TOUCH_END, this.onTouchEnd, this);
         this.node.off(Node.EventType.TOUCH_CANCEL, this.onTouchEnd, this);
         this.node.off(Node.EventType.MOUSE_WHEEL, this.onWheel, this);
+        this.node.off(Node.EventType.MOUSE_DOWN, this.onMouseDown, this);
+        this.node.off(Node.EventType.MOUSE_MOVE, this.onMouseMove, this);
+        this.node.off(Node.EventType.MOUSE_UP, this.onMouseUp, this);
     }
 
     // === Backend / Spieler-Persistenz ========================================
@@ -240,6 +290,7 @@ export class HexGame extends Component {
     // Spieler laden (GUID im localStorage) oder neu anlegen. Setzt am Ende
     // ueber finishInit() Burg/Maxerl und zeichnet erstmalig.
     private async initPlayer() {
+        await this.loadTerrain(); // Gelaende aus DB (oder generieren) VOR dem Spawn
         const storedGuid = sys.localStorage.getItem(GUID_KEY);
 
         // 1) Bekannten Spieler laden.
@@ -351,6 +402,7 @@ export class HexGame extends Component {
         this.refresh(true);
         this.redrawPath();
         this.buildTaskList();
+        if (!this.minimapBuilt) this.buildMinimap(); else this.updateMinimapViewport();
         this.setStatus(status + ' Klicke ein Feld (Gras/Wueste).');
     }
 
@@ -415,6 +467,58 @@ export class HexGame extends Component {
         });
         if (!res.ok) throw new Error('HTTP ' + res.status);
         return await res.json();
+    }
+
+    // === Gelaende (DB) =======================================================
+
+    // Gelaende aus der DB laden. Ist es leer ODER passt die Groesse nicht zur
+    // aktuellen mapCols/mapRows -> lokal prozedural generieren und hochladen.
+    // Danach liest terrainAt() aus dem Byte-Array.
+    private async loadTerrain() {
+        try {
+            const d = await this.apiGet('/terrain.php');
+            if (d && d.generated && d.data && d.cols === this.mapCols && d.rows === this.mapRows) {
+                this.terrainData = this.b64ToBytes(d.data);
+                this.terrainReady = true;
+                return;
+            }
+            // leer oder andere Groesse -> neu erzeugen + hochladen
+            this.generateTerrainLocal();
+            this.terrainReady = true;
+            this.apiPost('/terrain.php', {
+                cols: this.mapCols, rows: this.mapRows,
+                data: this.bytesToB64(this.terrainData!),
+            }).catch(() => {});
+        } catch {
+            // offline -> prozedural (Fallback), terrainReady bleibt false
+        }
+    }
+
+    // Ganze Welt prozedural in das Byte-Array schreiben (nur wenn DB leer/anders).
+    private generateTerrainLocal() {
+        const a = new Uint8Array(this.mapCols * this.mapRows);
+        for (let row = 0; row < this.mapRows; row++) {
+            const base = row * this.mapCols;
+            for (let col = 0; col < this.mapCols; col++) {
+                a[base + col] = TYPE_BYTES.indexOf(this.terrainAtProcedural(col, row));
+            }
+        }
+        this.terrainData = a;
+    }
+
+    private b64ToBytes(b64: string): Uint8Array {
+        const bin = atob(b64);
+        const a = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) a[i] = bin.charCodeAt(i);
+        return a;
+    }
+    private bytesToB64(bytes: Uint8Array): string {
+        let bin = '';
+        const chunk = 0x8000; // in Bloecken, sonst Stack-Overflow bei ~1 MB
+        for (let i = 0; i < bytes.length; i += chunk) {
+            bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk) as any);
+        }
+        return btoa(bin);
     }
 
     // === Fremde Spieler/Haeuser ==============================================
@@ -534,6 +638,14 @@ export class HexGame extends Component {
         this.searchBtnLabel = sb.label;
         this.searchBtn.active = false;
 
+        // Editor/Mal-Modus: Button ueber "Home"; blendet die Farbpalette ein.
+        // (Kein Login/Admin-Flag vorhanden -> Button ist immer sichtbar.)
+        const eb = this.makeButton('Editor', -95, -vs.height / 2 + 106,
+            new Color(120, 80, 130), () => this.toggleEditMode());
+        this.editBtn = eb.node;
+        this.editBtnLabel = eb.label;
+        this.buildPalette(vs);
+
         // Reise-Taskliste: Container in der rechten unteren Ecke. Eintraege
         // werden relativ dazu nach links/oben gestapelt (siehe buildTaskList).
         this.taskListNode = new Node('taskList');
@@ -592,6 +704,112 @@ export class HexGame extends Component {
         return { node: n, label: lbl };
     }
 
+    // === Karten-Editor (Mal-Modus) ==========================================
+
+    // Farbpalette: je Gelaende-Typ ein anklickbares Farbfeld (unten links,
+    // oberhalb der Buttons). Nur im Edit-Modus sichtbar.
+    private buildPalette(vs: { width: number, height: number }) {
+        this.paletteNode = new Node('palette');
+        this.paletteNode.setParent(this.node);
+        const startX = -vs.width / 2 + 60;
+        const y = -vs.height / 2 + 170;
+        const step = 94;
+        TYPE_BYTES.forEach((type, i) => {
+            const n = new Node('sw_' + type);
+            n.setParent(this.paletteNode);
+            n.setPosition(startX + i * step, y, 0);
+            const ut = n.addComponent(UITransform);
+            ut.setContentSize(86, 40);
+            ut.setAnchorPoint(0.5, 0.5);
+            this.paletteSwatches[type] = n.addComponent(Graphics);
+
+            const lblNode = new Node('t');
+            lblNode.setParent(n);
+            lblNode.setPosition(0, 0, 0);
+            const lbl = lblNode.addComponent(Label);
+            lbl.string = TYPE_LABELS[type] || type;
+            lbl.fontSize = 16;
+            lbl.color = new Color(255, 255, 255);
+
+            n.on(Node.EventType.TOUCH_END, (e: EventTouch) => {
+                e.propagationStopped = true;
+                this.selectPaint(type);
+            }, this);
+        });
+        this.paletteNode.active = false;
+        this.drawPalette();
+    }
+
+    // Palette zeichnen: Feld in Typ-Farbe, ausgewaehlter Pinsel mit weissem Rand.
+    private drawPalette() {
+        for (const type of TYPE_BYTES) {
+            const g = this.paletteSwatches[type];
+            if (!g) continue;
+            g.clear();
+            g.roundRect(-43, -20, 86, 40, 6);
+            g.fillColor = this.typeColors[type] || new Color(120, 120, 120);
+            g.fill();
+            g.lineWidth = type === this.paintType ? 4 : 2;
+            g.strokeColor = type === this.paintType ? new Color(255, 255, 255) : new Color(20, 20, 20);
+            g.stroke();
+        }
+    }
+
+    private toggleEditMode() {
+        this.editMode = !this.editMode;
+        this.paletteNode.active = this.editMode;
+        this.editBtnLabel.string = this.editMode ? 'Editor: AN' : 'Editor';
+        this.setStatus(this.editMode
+            ? 'Mal-Modus: RECHTE Maustaste faerbt (' + (TYPE_LABELS[this.paintType] || this.paintType) + '), links = verschieben.'
+            : 'Mal-Modus aus.');
+    }
+
+    private selectPaint(type: string) {
+        this.paintType = type;
+        this.drawPalette();
+        this.setStatus('Pinsel: ' + (TYPE_LABELS[type] || type));
+    }
+
+    // Ein Feld faerben: Byte im terrainData setzen, sichtbaren Bereich neu
+    // zeichnen und die Aenderung einzeln ans Backend schicken (kein Voll-Upload).
+    private paintAt(px: number, py: number) {
+        const hex = this.pickTile(px, py);
+        if (!hex) return;
+        if (!this.terrainReady || !this.terrainData) {
+            this.setStatus('Gelaende nicht aus DB geladen - Malen deaktiviert (offline?).');
+            return;
+        }
+        const b = TYPE_BYTES.indexOf(this.paintType);
+        const idx = hex.row * this.mapCols + hex.col;
+        if (b < 0 || this.terrainData[idx] === b) return; // nichts zu tun
+        this.terrainData[idx] = b;
+        this.refresh(true); // sichtbaren Ausschnitt neu aufbauen -> neue Farbe
+        this.apiPost('/paint.php', { col: hex.col, row: hex.row, type: b }).catch(() => {});
+        this.setStatus('Feld (' + hex.col + ',' + hex.row + ') -> ' + (TYPE_LABELS[this.paintType] || this.paintType));
+    }
+
+    // Malen an einer Bildschirm-Position (UI-Koordinaten -> Karten-lokal).
+    private paintAtUI(uiX: number, uiY: number) {
+        const local = this.mapRootUT.convertToNodeSpaceAR(new Vec3(uiX, uiY, 0));
+        this.paintAt(local.x, local.y);
+    }
+
+    // Rechte Maustaste: gedrueckt halten und ziehen -> durchgehend malen.
+    private onMouseDown(e: EventMouse) {
+        if (!this.editMode || e.getButton() !== EventMouse.BUTTON_RIGHT) return;
+        this.painting = true;
+        const p = e.getUILocation();
+        this.paintAtUI(p.x, p.y);
+    }
+    private onMouseMove(e: EventMouse) {
+        if (!this.painting) return;
+        const p = e.getUILocation();
+        this.paintAtUI(p.x, p.y);
+    }
+    private onMouseUp(_e: EventMouse) {
+        this.painting = false;
+    }
+
     // === Gelaende (prozedural) ===============================================
 
     // Stabiler Pseudo-Zufall 0..1 aus zwei Ganzzahlen.
@@ -602,7 +820,15 @@ export class HexGame extends Component {
         return n / 4294967295;
     }
 
+    // Terrain-Typ eines Feldes: aus dem DB-Array, sonst prozedural (Fallback).
     private terrainAt(col: number, row: number): string {
+        if (this.terrainReady && this.terrainData) {
+            return TYPE_BYTES[this.terrainData[row * this.mapCols + col]] || 'grass';
+        }
+        return this.terrainAtProcedural(col, row);
+    }
+
+    private terrainAtProcedural(col: number, row: number): string {
         if (col === this.homeCol && row === this.homeRow) return 'grass'; // Burg auf Land
         // grobe "Biome" in 3x3-Bloecken -> zusammenhaengende Berge/Seen
         const big = this.hash01(Math.floor(col / 3), Math.floor(row / 3));
@@ -816,24 +1042,53 @@ export class HexGame extends Component {
         this.node.on(Node.EventType.TOUCH_END, this.onTouchEnd, this);
         this.node.on(Node.EventType.TOUCH_CANCEL, this.onTouchEnd, this);
         this.node.on(Node.EventType.MOUSE_WHEEL, this.onWheel, this);
+        // Rechte Maustaste = malen (linke bleibt Pan/Klick). Nur echte Maus-Events
+        // unterscheiden die Tasten; TOUCH_* liefert immer nur die linke.
+        this.node.on(Node.EventType.MOUSE_DOWN, this.onMouseDown, this);
+        this.node.on(Node.EventType.MOUSE_MOVE, this.onMouseMove, this);
+        this.node.on(Node.EventType.MOUSE_UP, this.onMouseUp, this);
+        this.suppressContextMenu();
+    }
+
+    // Im Web-Build oeffnet die rechte Maustaste sonst das Browser-Kontextmenue.
+    private suppressContextMenu() {
+        if (this.ctxMenuHooked) return;
+        if (typeof document !== 'undefined' && document.addEventListener) {
+            document.addEventListener('contextmenu', (ev: any) => ev.preventDefault());
+            this.ctxMenuHooked = true;
+        }
     }
 
     private onTouchStart(_e: EventTouch) { this.dragMoved = 0; }
 
     private onTouchMove(e: EventTouch) {
+        if (this.painting) return; // rechte Maustaste malt gerade -> nicht pannen
         const d = e.getDelta();
         this.dragMoved += Math.abs(d.x) + Math.abs(d.y);
         const p = this.mapRoot.position;
         this.mapRoot.setPosition(p.x + d.x, p.y + d.y, 0);
         this.refresh();
+        this.updateMinimapViewport();
     }
 
     private onTouchEnd(e: EventTouch) {
         if (this.dragMoved > 12) return; // war ein Ziehen
+        if (this.editMode) return; // im Mal-Modus setzt Links-Klick keinen Wegpunkt (nur Pan)
+        if (this.searching) return;
         const ui = e.getUILocation();
         const local = this.mapRootUT.convertToNodeSpaceAR(new Vec3(ui.x, ui.y, 0));
-        const tile = this.pickTile(local.x, local.y);
-        if (tile) this.onTileClicked(tile);
+        // Ziel = feine Weltzelle UNTER dem Klick (15px-Raster wie die Burgen),
+        // nicht der Hex-Mittelpunkt -> Spieler bewegt sich frei auf dem Raster.
+        const cell = this.pixelToWorld(local.x, local.y);
+        // Begehbarkeit kommt vom Hex unter dieser Zelle (Wasser/Berg blockiert).
+        const c = this.worldToPixel(cell.wx, cell.wy);
+        const hex = this.pickTile(c.x, c.y);
+        if (!hex || !this.walkable[hex.type]) {
+            this.setStatus('Dieses Feld ist nicht begehbar (Wasser/Berg).');
+            return;
+        }
+        this.addTask(cell.wx, cell.wy);
+        this.setStatus('Reise zu (' + cell.wx + ',' + cell.wy + ') eingereiht ...');
     }
 
     private onWheel(e: EventMouse) {
@@ -852,6 +1107,7 @@ export class HexGame extends Component {
         this.mapRoot.setPosition(p.x * ratio, p.y * ratio, 0);
         this.mapRoot.setScale(this.zoom, this.zoom, 1);
         this.refresh();
+        this.updateMinimapViewport();
     }
 
     // Klickpunkt -> Feld (per Formel: nur ~9 Kandidaten pruefen).
@@ -878,18 +1134,6 @@ export class HexGame extends Component {
     // === Spiel-Logik =========================================================
 
     private isHome(t: Tile): boolean { return t.col === this.homeCol && t.row === this.homeRow; }
-
-    private onTileClicked(tile: Tile) {
-        if (this.searching) return;
-        if (!this.walkable[tile.type]) {
-            this.setStatus('Dieses Feld ist nicht begehbar (Wasser/Berg).');
-            return;
-        }
-        // Klick haengt einen Wegpunkt an (Start = letzter Wegpunkt bzw. Standort).
-        const w = this.pixelToWorld(tile.cx, tile.cy);
-        this.addTask(w.wx, w.wy);
-        this.setStatus('Reise zu (' + w.wx + ',' + w.wy + ') eingereiht ...');
-    }
 
     private onHomePressed() {
         this.searching = false;            // laufende Suche abbrechen
@@ -1171,6 +1415,135 @@ export class HexGame extends Component {
         const d = new Date(unix * 1000);
         const p = (v: number) => (v < 10 ? '0' + v : '' + v);
         return p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
+    }
+
+    // === Minimap (rechts oben) ===============================================
+
+    // Minimap einmalig aufbauen: Hintergrund, Gelaende-Uebersicht, Haeuser,
+    // Viewport-Rechteck + Klick-zum-Springen. Anker oben-rechts -> Inhalt liegt
+    // in x[-mmW,0], y[-mmH,0].
+    private buildMinimap() {
+        this.minimapBuilt = true;
+        const vs = view.getVisibleSize();
+        this.mmW = MINIMAP_W;
+        this.mmH = Math.round(MINIMAP_W * this.worldRows / this.worldCols);
+
+        this.minimapNode = new Node('minimap');
+        this.minimapNode.setParent(this.node);
+        this.minimapNode.setPosition(vs.width / 2 - 8, vs.height / 2 - 8, 0);
+        const ut = this.minimapNode.addComponent(UITransform);
+        ut.setContentSize(this.mmW, this.mmH);
+        ut.setAnchorPoint(1, 1); // oben-rechts
+
+        const bgNode = new Node('mmBg');
+        bgNode.setParent(this.minimapNode);
+        bgNode.setPosition(0, 0, 0);
+        const bg = bgNode.addComponent(Graphics);
+        bg.roundRect(-this.mmW - 4, -this.mmH - 4, this.mmW + 8, this.mmH + 8, 6);
+        bg.fillColor = new Color(10, 12, 18, 210); bg.fill();
+        bg.strokeColor = new Color(160, 165, 180, 220); bg.lineWidth = 1; bg.stroke();
+
+        ['grass', 'desert', 'water', 'stone'].forEach(t => {
+            this.minimapTerrain[t] = this.newGfx('mmT_' + t, this.minimapNode);
+        });
+        this.minimapHouseGfx = this.newGfx('mmHouses', this.minimapNode);
+        this.minimapViewGfx  = this.newGfx('mmView', this.minimapNode);
+
+        this.renderMinimapTerrain();
+        this.updateMinimapViewport();
+        this.fetchMinimapHouses();
+
+        this.minimapNode.on(Node.EventType.TOUCH_END, this.onMinimapClick, this);
+    }
+
+    // Weltpixel (mapRoot-lokal) <-> Minimap-lokale Koordinaten.
+    private worldToMinimap(mx: number, my: number): { x: number, y: number } {
+        let fx = (mx - this.worldLeft) / (this.worldCols * CELL);
+        let fy = (this.worldTop - my) / (this.worldRows * CELL);
+        fx = clamp(fx, 0, 1); fy = clamp(fy, 0, 1);
+        return { x: -this.mmW + fx * this.mmW, y: -fy * this.mmH };
+    }
+    private minimapToWorldPixel(lx: number, ly: number): { x: number, y: number } {
+        const fx = (lx + this.mmW) / this.mmW;
+        const fy = -ly / this.mmH;
+        return { x: this.worldLeft + fx * this.worldCols * CELL, y: this.worldTop - fy * this.worldRows * CELL };
+    }
+
+    // Terrain-Typ an einem Weltpixel (fuer die Uebersicht).
+    private terrainAtPixel(mx: number, my: number): string {
+        const row = clamp(Math.round((this.offY - my) / this.hexH), 0, this.mapRows - 1);
+        const col = clamp(Math.round((mx - this.offX) / this.hexW - 0.5 * (row & 1)), 0, this.mapCols - 1);
+        return this.terrainAt(col, row);
+    }
+
+    // Gelaende-Uebersicht abtasten und in die 4 Typ-Layer zeichnen (einmalig).
+    private renderMinimapTerrain() {
+        Object.keys(this.minimapTerrain).forEach(t => this.minimapTerrain[t].clear());
+        const S = MINIMAP_STEP;
+        for (let sy = 0; sy < this.mmH; sy += S) {
+            for (let sx = 0; sx < this.mmW; sx += S) {
+                const lx = -this.mmW + sx, ly = -sy;
+                const wp = this.minimapToWorldPixel(lx, ly);
+                this.minimapTerrain[this.terrainAtPixel(wp.x, wp.y)].rect(lx, ly - S, S, S);
+            }
+        }
+        Object.keys(this.minimapTerrain).forEach(t => {
+            const g = this.minimapTerrain[t]; g.fillColor = this.typeColors[t]; g.fill();
+        });
+    }
+
+    // Alle Haeuser (world.php) auf der Minimap in Fraktionsfarbe; eigene Burg markiert.
+    private fetchMinimapHouses() {
+        this.apiGet('/world.php').then(d => {
+            if (d && d.houses) { this.minimapHouses = d.houses; this.renderMinimapHouses(); }
+        }).catch(() => {});
+    }
+    private renderMinimapHouses() {
+        if (!this.minimapHouseGfx) return;
+        const g = this.minimapHouseGfx; g.clear();
+        for (const h of this.minimapHouses) {
+            const mp = this.worldToPixel(h.pos_x, h.pos_y);
+            const p = this.worldToMinimap(mp.x, mp.y);
+            g.circle(p.x, p.y, 2.2);
+            g.fillColor = new Color(h.color.r, h.color.g, h.color.b, 255);
+            g.fill();
+        }
+        // eigene Burg hervorheben (weisser Ring)
+        const ownP = this.worldToPixel(this.homeWX, this.homeWY);
+        const own = this.worldToMinimap(ownP.x, ownP.y);
+        g.circle(own.x, own.y, 3.2);
+        g.strokeColor = new Color(255, 255, 255, 240); g.lineWidth = 1.5; g.stroke();
+    }
+
+    // Sichtbaren Kartenausschnitt als Rechteck auf der Minimap.
+    private updateMinimapViewport() {
+        if (!this.minimapViewGfx) return;
+        const g = this.minimapViewGfx; g.clear();
+        const vs = view.getVisibleSize();
+        const corners = [[0, 0], [vs.width, 0], [0, vs.height], [vs.width, vs.height]];
+        let xMin = Infinity, xMax = -Infinity, yMin = Infinity, yMax = -Infinity;
+        for (const c of corners) {
+            const p = this.mapRootUT.convertToNodeSpaceAR(new Vec3(c[0], c[1], 0));
+            if (p.x < xMin) xMin = p.x; if (p.x > xMax) xMax = p.x;
+            if (p.y < yMin) yMin = p.y; if (p.y > yMax) yMax = p.y;
+        }
+        const a = this.worldToMinimap(xMin, yMax); // links-oben
+        const b = this.worldToMinimap(xMax, yMin); // rechts-unten
+        g.rect(a.x, b.y, Math.max(2, b.x - a.x), Math.max(2, a.y - b.y));
+        g.strokeColor = new Color(255, 255, 255, 230); g.lineWidth = 1.5; g.stroke();
+    }
+
+    // Klick auf die Minimap -> Hauptansicht dorthin zentrieren.
+    private onMinimapClick(e: EventTouch) {
+        e.propagationStopped = true; // nicht zusaetzlich Maxerl schicken
+        const vs = view.getVisibleSize();
+        const ui = e.getUILocation();
+        const lx = ui.x - vs.width / 2 - this.minimapNode.position.x;
+        const ly = ui.y - vs.height / 2 - this.minimapNode.position.y;
+        const wp = this.minimapToWorldPixel(lx, ly);
+        this.centerOn(wp.x, wp.y);
+        this.refresh();
+        this.updateMinimapViewport();
     }
 
     private setStatus(text: string) { this.statusLabel.string = text; }

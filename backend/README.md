@@ -24,7 +24,10 @@ versionierte Kopie. Bei Änderungen: hier editieren und nach `www` kopieren
 | POST    | `/api/addtask.php`          | Wegpunkt anhängen `{ guid, end_x, end_y }` |
 | POST    | `/api/deletetask.php`       | Wegpunkt löschen `{ guid, task_id }` (Re-Stitch; aktiver Leg → Reset) |
 | GET     | `/api/viewport.php`         | Fremde Häuser (Rechteck) + Spieler (live), `?minx&miny&maxx&maxy&exclude=guid` |
-| GET     | `/api/world.php`            | Alle Häuser + Fraktionsfarben (reserviert für Minimap) |
+| GET     | `/api/world.php`            | Alle Häuser + Fraktionsfarben (Minimap) |
+| GET     | `/api/terrain.php`          | Gelände laden: `{generated,cols,rows,data(base64)}` oder `{generated:false}` |
+| POST    | `/api/terrain.php`          | Gelände speichern `{ cols, rows, data(base64) }` (1 Byte/Feld, row-striped) |
+| POST    | `/api/paint.php`            | Ein Feld färben `{ col, row, type }` (setzt 1 Byte, kein Voll-Upload) |
 
 ### Antwortformat (player.php / addtask / deletetask)
 
@@ -63,4 +66,5 @@ houses (id PK, player_guid FK→players, pos_x, pos_y, created_at,
         INDEX(pos_x,pos_y))
 tasks  (id PK, player_guid FK→players, seq, end_x, end_y, started_at, created_at,
         INDEX(player_guid,seq))
+terrain(ridx PK = Karten-Reihe, cells BLOB = mapCols Bytes, 1 Typ-Byte/Feld)
 ```
